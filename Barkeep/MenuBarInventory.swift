@@ -34,8 +34,8 @@ enum MenuBarInventory {
         NSWorkspace.shared.open(url)
     }
 
-    /// Takes about a second, so it runs off the main thread. Asking Barkeep's own process
-    /// is served by the main run loop, which stays free while this awaits.
+    /// Runs off the main thread. Asking Barkeep's own process is served by the main run
+    /// loop, which stays free while this awaits.
     @MainActor static func snapshot() async -> MenuBarSnapshot {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         // Only app bundles own status items; skipping helpers avoids dozens of timeouts.
@@ -44,12 +44,31 @@ enum MenuBarInventory {
             .map { App(pid: $0.processIdentifier, bundleID: $0.bundleIdentifier) }
         let own = App(pid: ownPID, bundleID: Bundle.main.bundleIdentifier)
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        return await Task.detached(priority: .userInitiated) {
+        let start = ContinuousClock.now
+        let snapshot = await Task.detached(priority: .userInitiated) {
             MenuBarSnapshot(
-                others: apps.flatMap { items(of: $0, primaryHeight: primaryHeight) },
+                others: itemsInParallel(of: apps, primaryHeight: primaryHeight),
                 own: items(of: own, primaryHeight: primaryHeight)
             )
         }.value
+        Log.menuBar.info("Read \(snapshot.others.count) items from \(apps.count) apps in \(ContinuousClock.now - start, privacy: .public)")
+        return snapshot
+    }
+
+    /// Each app answers on its own time, and an unresponsive one costs the whole messaging
+    /// timeout, so asking them one at a time adds every wait together. In parallel the
+    /// scan takes about as long as the slowest batch instead.
+    private static func itemsInParallel(of apps: [App], primaryHeight: CGFloat) -> [MenuBarItemFrame] {
+        var results = [[MenuBarItemFrame]](repeating: [], count: apps.count)
+        results.withUnsafeMutableBufferPointer { buffer in
+            // Every iteration writes only its own slot, so the writes never overlap.
+            nonisolated(unsafe) let slots = buffer
+            DispatchQueue.concurrentPerform(iterations: apps.count) { index in
+                slots[index] = items(of: apps[index], primaryHeight: primaryHeight)
+            }
+        }
+        // Flattened in app order, so the result matches what the serial scan produced.
+        return results.flatMap(\.self)
     }
 
     private struct App: Sendable {
